@@ -661,6 +661,73 @@ impl ParkApp {
         }
     }
 
+    /// `call.unpark{stage:"rollback"}`: drop a dialed (not yet answered) agent
+    /// leg and return to `Parked`, so a re-registered endpoint can be dialed
+    /// again with a fresh leg. Idempotent: already `Parked` is a no-op, and an
+    /// answered leg (`LegReady`/`Bridged`) is never rolled back.
+    async fn rollback_agent_leg(
+        &mut self,
+        controller: &mut super::CallController,
+        context: &ApplicationContext,
+        reason: Option<&str>,
+    ) -> anyhow::Result<AppAction> {
+        let reason = reason.unwrap_or("agent_transport_closed").to_string();
+        match self.state {
+            ParkState::Parked => {
+                tracing::debug!(
+                    session_id = %context.call_info.session_id,
+                    "park: rollback ignored — already parked"
+                );
+                return Ok(AppAction::Continue);
+            }
+            ParkState::Dialing => {}
+            other => {
+                // LegReady / Bridged: the endpoint already answered — this is a
+                // mid-call loss, not a re-dial candidate. Leave teardown to the
+                // normal call path.
+                tracing::warn!(
+                    session_id = %context.call_info.session_id,
+                    state = ?other,
+                    "park: rollback refused — agent leg already answered"
+                );
+                return Ok(AppAction::Continue);
+            }
+        }
+        if let Some(leg) = self.agent_leg.take() {
+            controller.remove_legs(&[leg], "park_agent_rollback");
+        }
+        controller.cancel_timeout(RING_TIMEOUT_ID);
+        self.state = ParkState::Parked;
+        park_registry().update_state(&context.call_info.session_id, ParkState::Parked);
+        // Caller goes back to the first-stage ringback so it doesn't keep the
+        // "agent is ringing" tone while nobody is ringing.
+        if let Some(ringback) = self.ringback.clone() {
+            let _ = controller.ring_with_early_media(&ringback);
+        }
+        emit_park_event(
+            context,
+            &crate::rwi::ParkAgentLeg {
+                call_id: context.call_info.session_id.clone(),
+                context: self.params.context.clone(),
+                key: self
+                    .key
+                    .clone()
+                    .map(|k| k.display_key())
+                    .unwrap_or_default(),
+                state: "rollback".to_string(),
+                leg_id: None,
+                destination: None,
+                reason: Some(reason.clone()),
+            },
+        );
+        tracing::info!(
+            session_id = %context.call_info.session_id,
+            reason = %reason,
+            "park: agent leg rolled back to parked"
+        );
+        Ok(AppAction::Continue)
+    }
+
     /// `call.unpark{stage:"bridge"}`: answer the caller, bridge with the
     /// agent leg, optionally start recording. Requires `LegReady` — a
     /// `bridge` while still `Parked` is rejected (doc 附录B).
@@ -939,6 +1006,9 @@ impl CallApp for ParkApp {
                     Some(ParkStage::Leg) | None => {
                         self.dial_agent_leg(controller, context, destination).await
                     }
+                    Some(ParkStage::Rollback) => {
+                        self.rollback_agent_leg(controller, context, reason.as_deref()).await
+                    }
                 }
             }
             "park_agent_ringing" => {
@@ -1163,6 +1233,7 @@ impl ParkApp {
             "stage": stage.map(|s| match s {
                 ParkStage::Leg => "leg",
                 ParkStage::Bridge => "bridge",
+                ParkStage::Rollback => "rollback",
             }),
             "destination": destination,
             "cancel": cancel.unwrap_or(false),

@@ -169,6 +169,9 @@ pub type CallCommandRx = mpsc::Receiver<CallCommand>;
 pub enum ParkStage {
     Leg,
     Bridge,
+    /// Roll back a dialed agent leg and return the call to `Parked`
+    /// (endpoint transport died before answering). The caller stays parked.
+    Rollback,
 }
 
 /// Unified command for session control
