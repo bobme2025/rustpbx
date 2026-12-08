@@ -90,3 +90,6 @@ Weixin*.png
 
 # Rotated runtime logs
 *.log.*
+
+# CodeGraph 本地索引缓存（codegraph.db/daemon.log 等，每台机器一份）
+.codegraph/
