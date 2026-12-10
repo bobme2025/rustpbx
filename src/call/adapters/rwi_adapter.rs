@@ -65,6 +65,7 @@ pub fn rwi_to_call_command(
             reason,
             ring_timeout_secs,
             record,
+            aor,
             ..
         } => Ok(CallCommand::Unpark {
             stage,
@@ -73,6 +74,7 @@ pub fn rwi_to_call_command(
             reason,
             ring_timeout_secs,
             record,
+            aor,
         }),
 
         // ========================================================================

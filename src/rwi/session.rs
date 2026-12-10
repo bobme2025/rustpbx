@@ -457,6 +457,10 @@ pub enum RwiCommandPayload {
         cancel: bool,
         #[serde(default)]
         reason: Option<String>,
+        /// 本次命令属于哪一代 AOR（注册号）。拉腿时落到腿记录上，归位时
+        /// 比对——对不上说明腿已换代，命令不生效（回执 `unchanged`）。
+        #[serde(default)]
+        aor: Option<String>,
     },
     /// List parked calls (daemon 对账 / 兜底). Processor-level, answered
     /// directly from the park registry.

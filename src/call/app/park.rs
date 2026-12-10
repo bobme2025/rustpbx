@@ -152,6 +152,30 @@ pub enum ParkState {
     ReParked,
 }
 
+impl ParkState {
+    /// 状态在 RWI 回执里的标签。
+    pub fn as_label(self) -> &'static str {
+        match self {
+            ParkState::Parked => "parked",
+            ParkState::Dialing => "dialing",
+            ParkState::LegReady => "leg_ready",
+            ParkState::Bridged => "bridged",
+            ParkState::ReParked => "re_parked",
+        }
+    }
+
+    /// 归位（`call.unpark{stage:"rollback"}`）的落点，按命令到达时的状态推导。
+    /// 归位是确定性的，所以回执不依赖异步摘腿是否跑完：
+    /// 主叫没被 answer 过 → `parked`（回第一段、重放彩铃）；
+    /// 主叫已被 answer → `re_parked`（保持音，绝不再发 183）。
+    pub fn rollback_target(self) -> &'static str {
+        match self {
+            ParkState::Parked | ParkState::Dialing | ParkState::LegReady => "parked",
+            ParkState::Bridged | ParkState::ReParked => "re_parked",
+        }
+    }
+}
+
 /// One parked-call record (doc 附录B).
 #[derive(Debug, Clone, Serialize)]
 pub struct ParkEntry {
@@ -166,6 +190,10 @@ pub struct ParkEntry {
     /// Resolved ringback source string (path / `tone://`).
     pub progress: Option<String>,
     pub state: ParkState,
+    /// 这条端腿是哪个 AOR（注册号）拉起来的。归位命令带着自己那张号来比对，
+    /// 对不上说明腿已经换代（老连接的迟到命令），一律不生效——这就是
+    /// "不靠同步等待、靠腿的归属做 CAS" 的落点标记。
+    pub agent_aor: Option<String>,
     /// Epoch millis when the call entered the park.
     pub parked_at: i64,
     /// Destination the agent leg is being / was dialed to.
@@ -213,6 +241,23 @@ pub fn park_registry() -> &'static ParkRegistry {
     &PARK_REGISTRY
 }
 
+/// `call.unpark` 回执的落点（`to_state`）：`parked` / `re_parked` / `unchanged`。
+///
+/// 命令带着发起连接自己的 AOR 来，和"这条腿是谁拉的"比对：
+/// - 对不上 → `unchanged`，命令不生效（腿已经换代，不能拆别人的腿）；
+/// - 对得上（或一侧没有号可比）→ 按命令到达时的状态给确定落点。
+///
+/// 呼叫已经不在 park 里返回 `None`（daemon 按"归 0"处理）。
+pub fn rollback_outcome(session_id: &str, cmd_aor: Option<&str>) -> Option<&'static str> {
+    let entry = park_registry().resolve(&ParkLookup::SessionId(session_id.to_string()))?;
+    if let (Some(current), Some(cmd)) = (entry.agent_aor.as_deref(), cmd_aor)
+        && current != cmd
+    {
+        return Some("unchanged");
+    }
+    Some(entry.state.rollback_target())
+}
+
 impl Default for ParkRegistry {
     fn default() -> Self {
         Self::new()
@@ -257,6 +302,16 @@ impl ParkRegistry {
         for mut item in self.entries.iter_mut() {
             if item.value().call_id == session_id {
                 item.value_mut().state = state;
+                return;
+            }
+        }
+    }
+
+    /// 记下这条端腿是哪个 AOR 拉起来的（`None` = 腿已摘掉）。
+    pub fn update_agent_aor(&self, session_id: &str, aor: Option<String>) {
+        for mut item in self.entries.iter_mut() {
+            if item.value().call_id == session_id {
+                item.value_mut().agent_aor = aor;
                 return;
             }
         }
@@ -541,6 +596,8 @@ pub struct ParkApp {
     ringback2: Option<String>,
     state: ParkState,
     agent_leg: Option<String>,
+    /// 当前端腿的来源 AOR（归位命令的 CAS 依据，见 [`ParkState::rollback_target`]）。
+    agent_aor: Option<String>,
     ring_timeout: Option<Duration>,
     /// 换端回退（ReParked）时给主叫放的音源；`None` = 静音。
     repark_audio: Option<String>,
@@ -562,6 +619,7 @@ impl ParkApp {
             ringback2: None,
             state: ParkState::Parked,
             agent_leg: None,
+            agent_aor: None,
             ring_timeout: None,
             repark_audio: None,
             caller_answered: false,
@@ -643,6 +701,7 @@ impl ParkApp {
         controller: &mut super::CallController,
         context: &ApplicationContext,
         destination: Option<String>,
+        aor: Option<String>,
     ) -> anyhow::Result<AppAction> {
         let Some(destination) = destination.or_else(|| self.params.agent.clone().map(|ext| format!("sip:{}@local", ext))) else {
             tracing::error!(
@@ -674,11 +733,13 @@ impl ParkApp {
                     "park: agent leg dialing (stage:leg)"
                 );
                 self.agent_leg = Some(leg_id.clone());
+                self.agent_aor = aor.clone();
                 self.state = ParkState::Dialing;
                 park_registry().update_state(
                     &context.call_info.session_id,
                     ParkState::Dialing,
                 );
+                park_registry().update_agent_aor(&context.call_info.session_id, aor);
                 emit_park_event(
                     context,
                     &crate::rwi::ParkAgentLeg {
@@ -733,7 +794,21 @@ impl ParkApp {
         controller: &mut super::CallController,
         context: &ApplicationContext,
         reason: Option<&str>,
+        cmd_aor: Option<&str>,
     ) -> anyhow::Result<AppAction> {
+        // CAS：腿是这张号拉的才允许拆。对不上说明这条腿已经换成新连接的了，
+        // 老连接迟到的归位命令到此为止——什么都不做，回执给 `unchanged`。
+        if let (Some(current), Some(cmd)) = (self.agent_aor.as_deref(), cmd_aor)
+            && current != cmd
+        {
+            tracing::info!(
+                session_id = %context.call_info.session_id,
+                leg_aor = %current,
+                cmd_aor = %cmd,
+                "park: rollback ignored — agent leg belongs to another AOR"
+            );
+            return Ok(AppAction::Continue);
+        }
         let reason = reason.unwrap_or("agent_transport_closed").to_string();
         match self.state {
             ParkState::Parked => {
@@ -758,6 +833,8 @@ impl ParkApp {
         if let Some(leg) = self.agent_leg.take() {
             controller.remove_legs(&[leg], "park_agent_rollback");
         }
+        self.agent_aor = None;
+        park_registry().update_agent_aor(&context.call_info.session_id, None);
         controller.cancel_timeout(RING_TIMEOUT_ID);
         self.state = ParkState::Parked;
         park_registry().update_state(&context.call_info.session_id, ParkState::Parked);
@@ -830,6 +907,8 @@ impl ParkApp {
         if let Some(leg) = self.agent_leg.take() {
             controller.remove_legs(&[leg], "park_agent_switch");
         }
+        self.agent_aor = None;
+        park_registry().update_agent_aor(&context.call_info.session_id, None);
         controller.cancel_timeout(RING_TIMEOUT_ID);
         self.state = ParkState::ReParked;
         park_registry().update_state(&context.call_info.session_id, ParkState::ReParked);
@@ -1054,6 +1133,7 @@ impl CallApp for ParkApp {
             called: self.called.clone(),
             progress: Some(ringback.clone()),
             state: ParkState::Parked,
+            agent_aor: None,
             parked_at: chrono::Utc::now().timestamp_millis(),
             agent_destination: None,
         };
@@ -1136,6 +1216,7 @@ impl CallApp for ParkApp {
                     .map(str::to_string);
                 let cancel = data.get("cancel").and_then(|v| v.as_bool()).unwrap_or(false);
                 let reason = data.get("reason").and_then(|v| v.as_str()).map(str::to_string);
+                let aor = data.get("aor").and_then(|v| v.as_str()).map(str::to_string);
                 let record = data.get("record").and_then(|v| v.as_bool());
                 if let Some(secs) = data.get("ring_timeout_secs").and_then(|v| v.as_u64()) {
                     self.ring_timeout = Some(Duration::from_secs(secs));
@@ -1157,10 +1238,12 @@ impl CallApp for ParkApp {
                         self.bridge_stage(controller, context, record).await
                     }
                     Some(ParkStage::Leg) | None => {
-                        self.dial_agent_leg(controller, context, destination).await
+                        self.dial_agent_leg(controller, context, destination, aor)
+                            .await
                     }
                     Some(ParkStage::Rollback) => {
-                        self.rollback_agent_leg(controller, context, reason.as_deref()).await
+                        self.rollback_agent_leg(controller, context, reason.as_deref(), aor.as_deref())
+                            .await
                     }
                 }
             }
@@ -1415,6 +1498,7 @@ impl ParkApp {
             reason,
             ring_timeout_secs,
             record,
+            aor,
         } = command
         else {
             return None;
@@ -1430,6 +1514,7 @@ impl ParkApp {
             "reason": reason,
             "ring_timeout_secs": ring_timeout_secs,
             "record": record,
+            "aor": aor,
         }))
     }
 }
@@ -1557,6 +1642,7 @@ mod tests {
             called: "980885001".into(),
             progress: Some("tone://450,1000".into()),
             state: ParkState::Parked,
+            agent_aor: None,
             parked_at: 1_732_500_000_123,
             agent_destination: None,
         };
@@ -1615,6 +1701,7 @@ mod tests {
             called: String::new(),
             progress: None,
             state: ParkState::Parked,
+            agent_aor: None,
             parked_at: 0,
             agent_destination: None,
         };
@@ -1644,6 +1731,7 @@ mod tests {
             reason: None,
             ring_timeout_secs: None,
             record: None,
+            aor: None,
         };
         let payload = ParkApp::unpark_event_payload(&cmd).unwrap();
         assert_eq!(payload["stage"], "leg");
@@ -1676,6 +1764,7 @@ mod tests {
             called: "980885001".into(),
             progress: None,
             state: ParkState::Parked,
+            agent_aor: None,
             parked_at: 0,
             agent_destination: None,
         }

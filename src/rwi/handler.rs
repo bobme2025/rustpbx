@@ -276,6 +276,11 @@ async fn handle_text_message(
     }
 
     let params = value.get("params").unwrap_or(&serde_json::Value::Null);
+    // call.unpark 带的 AOR（腿的代次）：回执里判断这条命令是否还作用于当前腿。
+    let unpark_aor = params
+        .get("aor")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
 
     let command = match parse_action(&action, params, &action_id) {
         Ok(cmd) => cmd,
@@ -373,7 +378,13 @@ async fn handle_text_message(
         result = outcome,
         "RWI command completed"
     );
-    let event = build_command_result_event(&action_id, &action, call_id.as_deref(), result);
+    let event = build_command_result_event(
+        &action_id,
+        &action,
+        call_id.as_deref(),
+        result,
+        unpark_aor.as_deref(),
+    );
     if let Ok(json) = serde_json::to_string(&event) {
         let _ = ws_tx.send(json);
     }
@@ -386,6 +397,7 @@ fn build_command_result_event(
     action: &str,
     call_id: Option<&str>,
     result: Result<CommandResult, CommandError>,
+    unpark_aor: Option<&str>,
 ) -> serde_json::Value {
     match result {
         Ok(cmd_result) => {
@@ -500,6 +512,16 @@ fn build_command_result_event(
                     event["status"] = serde_json::json!("success");
                     event["data"] = serde_json::json!({ "entry": entry });
                 }
+            }
+            // call.unpark 回执带落点：端掉线时 daemon 按 to_state 直接摆自己的
+            // parkStage（parked → 0 / re_parked → 4 / unchanged → 不动），不再
+            // 自己猜"主叫有没有被 answer 过"。落点是确定性的（见
+            // ParkState::rollback_target），不依赖异步摘腿是否跑完。
+            if action == "call.unpark"
+                && let Some(to_state) = call_id
+                    .and_then(|cid| crate::call::app::park::rollback_outcome(cid, unpark_aor))
+            {
+                event["to_state"] = serde_json::json!(to_state);
             }
             event
         }

@@ -261,6 +261,10 @@ pub enum CallCommand {
         /// the park target asked for recording).
         #[serde(default)]
         record: Option<bool>,
+        /// 本次拉腿/归位属于哪一代 AOR（注册号）。拉腿时记在腿记录上，
+        /// 归位时比对：对不上就是老连接迟到的命令，一律不生效。
+        #[serde(default)]
+        aor: Option<String>,
     },
 
     /// Hangup the session or a specific leg
