@@ -49,6 +49,31 @@ const KUBE_MEDIA_PREFIX: &str = "kubeMedia_";
 /// uploaded `agents/{ext}/ringback.wav` exists.
 pub const DEFAULT_PARK_TONE: &str = "tone://450,1000";
 
+/// Header stamped on a *switch* agent leg (dialed from `ReParked`).
+///
+/// The receiving endpoint uses it, together with the CTI `switchGrant`, as the
+/// second factor that authorises answering this INVITE automatically. A plain
+/// first-stage park INVITE never carries it, so a normal inbound call can never
+/// be auto-answered by the switch path.
+pub const SWITCH_HEADER: &str = "X-Pocket-Switch";
+
+/// Build the extra headers for the agent leg. Empty for the first-stage dial.
+fn switch_headers(switching: bool, call_id: &str) -> Vec<rsipstack::sip::Header> {
+    if !switching {
+        return Vec::new();
+    }
+    vec![rsipstack::sip::Header::Other(
+        SWITCH_HEADER.into(),
+        call_id.to_string(),
+    )]
+}
+
+/// `call.unpark{stage:"leg"}` 的合法前置状态：第一次挂起（`Parked`）与换端回退后的
+/// 二次挂起（`ReParked`）都允许；正在振铃 / 已接通的两段一律拒绝，否则会有两条端腿同时在途。
+fn can_dial_agent_leg(state: ParkState) -> bool {
+    matches!(state, ParkState::Parked | ParkState::ReParked)
+}
+
 // ─── Park key ───────────────────────────────────────────────────────────────
 
 /// Normalized correlation key of a parked call.
@@ -116,6 +141,15 @@ pub enum ParkState {
     LegReady,
     /// Caller answered and bridged with the agent.
     Bridged,
+    /// Mid-call device switch: the agent leg was dropped while the caller
+    /// stayed answered (on hold audio), waiting for a new
+    /// `call.unpark{stage:"leg"}` to dial the replacement endpoint.
+    ///
+    /// Distinct from [`ParkState::Parked`] on purpose: the caller is already
+    /// answered here, so no 183/early media may be sent again, and the
+    /// timeout / failure paths must fall back to this state rather than to
+    /// `Parked`.
+    ReParked,
 }
 
 /// One parked-call record (doc 附录B).
@@ -368,6 +402,9 @@ pub struct ParkAppParams {
     /// Explicit correlation header name override (deployment level; normally
     /// from `[park] key_header`).
     pub key_header: Option<String>,
+    /// 换端回退（ReParked）时放给主叫的音源（`repark_audio=` 参数）。
+    /// 不留 = 静音；`tone://…` / http(s) URL / 本地文件均可，循环播放。
+    pub repark_audio: Option<String>,
 }
 
 impl Default for ParkAppParams {
@@ -381,6 +418,7 @@ impl Default for ParkAppParams {
             record: true,
             max: None,
             key_header: None,
+            repark_audio: None,
         }
     }
 }
@@ -417,6 +455,7 @@ impl ParkAppParams {
                 .unwrap_or(true),
             max: params.get("max").and_then(|v| v.as_u64()).map(|v| v as usize),
             key_header: str_field(params, "key_header"),
+            repark_audio: str_field(params, "repark_audio"),
         }
     }
 
@@ -452,6 +491,7 @@ impl ParkAppParams {
                     "record" => out.record = v.is_empty() || v == "1" || v.eq_ignore_ascii_case("true"),
                     "max" => out.max = v.parse::<usize>().ok(),
                     "key_header" if !v.is_empty() => out.key_header = Some(v),
+                    "repark_audio" if !v.is_empty() => out.repark_audio = Some(v),
                     _ => {}
                 }
             }
@@ -502,6 +542,12 @@ pub struct ParkApp {
     state: ParkState,
     agent_leg: Option<String>,
     ring_timeout: Option<Duration>,
+    /// 换端回退（ReParked）时给主叫放的音源；`None` = 静音。
+    repark_audio: Option<String>,
+    /// 主叫是否已经应答（200）。全程唯一的事实来源：所有"还要不要再发
+    /// 183 / 要不要再 answer"的判断都读它，**不要**用 `state` 推断——
+    /// `dial_agent_leg` 会把 ReParked 也改成 Dialing，光看 state 分不出来。
+    caller_answered: bool,
 }
 
 impl ParkApp {
@@ -517,6 +563,8 @@ impl ParkApp {
             state: ParkState::Parked,
             agent_leg: None,
             ring_timeout: None,
+            repark_audio: None,
+            caller_answered: false,
         }
     }
 
@@ -603,16 +651,19 @@ impl ParkApp {
             );
             return Ok(AppAction::Continue);
         };
-        if self.state != ParkState::Parked {
+        if !can_dial_agent_leg(self.state) {
             tracing::warn!(
                 session_id = %context.call_info.session_id,
                 state = ?self.state,
-                "park: unpark leg in non-Parked state — ignored"
+                "park: unpark leg in non-Parked/ReParked state — ignored"
             );
             return Ok(AppAction::Continue);
         }
+        // 换端腿的判据：只有从 ReParked 发出才带 X-Pocket-Switch，第一段（Parked）
+        // 的普通呼入不带，端侧的一次性自动应答由此不会被误触发。
+        let switching = matches!(self.state, ParkState::ReParked);
         match controller
-            .originate_call_with_headers(&destination, None, Vec::new(), Some(LegPurpose::Agent))
+            .originate_call_with_headers(&destination, None, switch_headers(switching, &context.call_info.session_id), Some(LegPurpose::Agent))
             .await
         {
             Ok(leg_id) => {
@@ -661,10 +712,22 @@ impl ParkApp {
         }
     }
 
-    /// `call.unpark{stage:"rollback"}`: drop a dialed (not yet answered) agent
-    /// leg and return to `Parked`, so a re-registered endpoint can be dialed
-    /// again with a fresh leg. Idempotent: already `Parked` is a no-op, and an
-    /// answered leg (`LegReady`/`Bridged`) is never rolled back.
+    /// `call.unpark{stage:"rollback"}`: drop the current agent leg and return
+    /// to a re-dialable state so another endpoint can be dialed with a fresh leg.
+    ///
+    /// Three sources, three targets:
+    ///
+    /// - `Dialing` — the leg never answered: back to `Parked`, caller keeps
+    ///   hearing the first-stage ringback (unchanged legacy behaviour).
+    /// - `LegReady` — the endpoint answered but the caller was not bridged yet:
+    ///   back to `Parked`. Safe because the caller is still unanswered, so the
+    ///   183 ringback is still the right thing to play.
+    /// - `Bridged` — mid-call device switch: unbridge, put hold audio on the
+    ///   caller, drop the old leg and enter `ReParked`. The caller is already
+    ///   answered here, so **no 183 / early media may be sent**.
+    ///
+    /// Idempotent: already `Parked` is a no-op, and a second rollback while
+    /// `ReParked` is ignored (the caller is already on hold).
     async fn rollback_agent_leg(
         &mut self,
         controller: &mut super::CallController,
@@ -680,17 +743,16 @@ impl ParkApp {
                 );
                 return Ok(AppAction::Continue);
             }
-            ParkState::Dialing => {}
-            other => {
-                // LegReady / Bridged: the endpoint already answered — this is a
-                // mid-call loss, not a re-dial candidate. Leave teardown to the
-                // normal call path.
-                tracing::warn!(
+            ParkState::ReParked => {
+                tracing::debug!(
                     session_id = %context.call_info.session_id,
-                    state = ?other,
-                    "park: rollback refused — agent leg already answered"
+                    "park: rollback ignored — already re-parked (caller on hold)"
                 );
                 return Ok(AppAction::Continue);
+            }
+            ParkState::Dialing | ParkState::LegReady => {}
+            ParkState::Bridged => {
+                return self.repark_from_bridged(controller, context, reason).await;
             }
         }
         if let Some(leg) = self.agent_leg.take() {
@@ -700,9 +762,12 @@ impl ParkApp {
         self.state = ParkState::Parked;
         park_registry().update_state(&context.call_info.session_id, ParkState::Parked);
         // Caller goes back to the first-stage ringback so it doesn't keep the
-        // "agent is ringing" tone while nobody is ringing.
-        if let Some(ringback) = self.ringback.clone() {
-            let _ = controller.ring_with_early_media(&ringback);
+        // "agent is ringing" tone while nobody is ringing. Only valid while
+        // the caller is still unanswered.
+        if !self.caller_answered {
+            if let Some(ringback) = self.ringback.clone() {
+                let _ = controller.ring_with_early_media(&ringback);
+            }
         }
         emit_park_event(
             context,
@@ -728,6 +793,71 @@ impl ParkApp {
         Ok(AppAction::Continue)
     }
 
+    /// `Bridged` → `ReParked`: the mid-call device switch primitive.
+    ///
+    /// Unbridge first (so the caller stops hearing the leaving endpoint),
+    /// replace the media with the configured hold audio (silence by default),
+    /// then drop the old leg. The caller stays answered throughout — that is
+    /// what makes the switch invisible to CCM/CCS.
+    async fn repark_from_bridged(
+        &mut self,
+        controller: &mut super::CallController,
+        context: &ApplicationContext,
+        reason: String,
+    ) -> anyhow::Result<AppAction> {
+        // 1. Split the caller ↔ agent bridge. `Unbridge` clears the session's
+        //    bridge; the caller leg itself stays up.
+        controller.unbridge()?;
+        // 2. Give the caller something to hear. `silent` (no configured source)
+        //    keeps the media path quiet instead of leaking hold music into the
+        //    recording / making the caller think they were transferred.
+        //    Loops until `park_agent_ringing` or the bridge replaces it.
+        if let Some(src) = self.repark_audio.clone() {
+            if let Err(e) = controller
+                .play_audio_with_options(src.clone(), None, true, false)
+                .await
+            {
+                // A missing/unreadable prompt must not fail the switch.
+                tracing::warn!(
+                    session_id = %context.call_info.session_id,
+                    source = %src,
+                    error = %e,
+                    "park: repark audio failed to start — continuing silent"
+                );
+            }
+        }
+        // 3. Drop the leaving endpoint's leg (sends BYE to it).
+        if let Some(leg) = self.agent_leg.take() {
+            controller.remove_legs(&[leg], "park_agent_switch");
+        }
+        controller.cancel_timeout(RING_TIMEOUT_ID);
+        self.state = ParkState::ReParked;
+        park_registry().update_state(&context.call_info.session_id, ParkState::ReParked);
+        emit_park_event(
+            context,
+            &crate::rwi::ParkAgentLeg {
+                call_id: context.call_info.session_id.clone(),
+                context: self.params.context.clone(),
+                key: self
+                    .key
+                    .clone()
+                    .map(|k| k.display_key())
+                    .unwrap_or_default(),
+                state: "repark".to_string(),
+                leg_id: None,
+                destination: None,
+                reason: Some(reason.clone()),
+            },
+        );
+        tracing::info!(
+            session_id = %context.call_info.session_id,
+            reason = %reason,
+            hold_audio = self.repark_audio.as_deref().unwrap_or("silent"),
+            "park: agent leg rolled back to re-parked (caller answered, on hold)"
+        );
+        Ok(AppAction::Continue)
+    }
+
     /// `call.unpark{stage:"bridge"}`: answer the caller, bridge with the
     /// agent leg, optionally start recording. Requires `LegReady` — a
     /// `bridge` while still `Parked` is rejected (doc 附录B).
@@ -748,15 +878,23 @@ impl ParkApp {
         let Some(agent_leg) = self.agent_leg.clone() else {
             return Ok(AppAction::Continue);
         };
-        // Stop the looped park ringback before re-routing media to the agent.
+        // Stop the looped park ringback (or the re-park hold audio) before
+        // re-routing media to the agent.
         let _ = controller.stop_audio().await;
-        controller.answer().await?;
+        // The caller may already be answered (mid-call device switch): a second
+        // 200 OK is a protocol error, and the recording is already running —
+        // re-starting it would open another segment file.
+        if !self.caller_answered {
+            controller.answer().await?;
+        }
+        // Release the hold leg-wise: no-op when the caller was never held.
+        let _ = controller.unhold("caller").await;
         controller
             .bridge(LegId::from("caller"), LegId::new(&agent_leg))?;
         // Recording precedence: explicit `call.unpark{record}` → the park
         // target's `record=` param → default on. (Previously the target param
         // was parsed but never consulted, so `park:…?record=0` still recorded.)
-        if resolve_record(record, self.params.record) {
+        if !self.caller_answered && resolve_record(record, self.params.record) {
             // Best-effort: the caller is already answered and bridged, so a
             // recording failure (e.g. disk full) must not tear down a healthy
             // call. Log and continue rather than propagating the error.
@@ -769,6 +907,7 @@ impl ParkApp {
             }
         }
         self.state = ParkState::Bridged;
+        self.caller_answered = true;
         park_registry().update_state(&context.call_info.session_id, ParkState::Bridged);
         emit_park_event(
             context,
@@ -933,6 +1072,20 @@ impl CallApp for ParkApp {
         }
         self.ringback = Some(ringback.clone());
         self.ringback2 = self.params.progress2.clone();
+        // 换端回退音源：只认能放得起来的来源，放不起来的降级成静音并留痕，
+        // 不要在换端那一刻才发现放不出来。
+        self.repark_audio = match self.params.repark_audio.clone() {
+            Some(src) if is_usable_ringback_source(&src) => Some(src),
+            Some(src) => {
+                tracing::warn!(
+                    session_id = %context.call_info.session_id,
+                    repark_audio = %src,
+                    "park: repark_audio 不是可播放来源（tone://、http(s) 或已存在的文件）— 换端时按静音处理"
+                );
+                None
+            }
+            None => None,
+        };
         self.ring_timeout = park_config(context).and_then(|c| c.ring_timeout_secs).map(Duration::from_secs);
 
         // Hold the caller: 183 Session Progress + looping ringback. No
@@ -1020,6 +1173,11 @@ impl CallApp for ParkApp {
                 // 端腿已振铃：主叫从第一段等待音切到第二段（progress2=），
                 // 只切放音，不重发 183（early media 已建立，见 send_early_media）。
                 if self.state == ParkState::Dialing {
+                    // 主叫已经被应答过（换端回退后的第二段）就不能再切回铃音：
+                    // 200 之后再发 183 是协议错，听感上也会让主叫以为被转走了。
+                    if self.caller_answered {
+                        return Ok(AppAction::Continue);
+                    }
                     match self.ringback2.clone() {
                         Some(ringback2) if is_usable_ringback_source(&ringback2) => {
                             tracing::info!(
@@ -1104,14 +1262,19 @@ impl CallApp for ParkApp {
                 }
                 controller.cancel_timeout(RING_TIMEOUT_ID);
                 self.agent_leg = None;
-                self.state = ParkState::Parked;
-                // 端腿失败回到 Parked：把主叫的等待音切回第一段。
-                if let Some(ringback) = self.ringback.clone() {
-                    let _ = controller.ring_with_early_media(&ringback);
+                // 主叫已应答（换端回退）→ 回 ReParked 继续听保持音，绝不重放 183；
+                // 未应答 → 回 Parked 并切回第一段等待音。
+                if self.caller_answered {
+                    self.state = ParkState::ReParked;
+                } else {
+                    self.state = ParkState::Parked;
+                    if let Some(ringback) = self.ringback.clone() {
+                        let _ = controller.ring_with_early_media(&ringback);
+                    }
                 }
                 park_registry().update_state(
                     &context.call_info.session_id,
-                    ParkState::Parked,
+                    self.state,
                 );
                 emit_park_event(
                     context,
@@ -1152,6 +1315,33 @@ impl CallApp for ParkApp {
         }
         if let Some(leg) = self.agent_leg.take() {
             controller.remove_legs(&[leg], "park_ring_timeout");
+        }
+        if self.caller_answered {
+            // 换端后新腿振铃超时：主叫已经是"接通"状态，回到 ReParked 继续
+            // 听保持音，等 daemon 决定是把旧端接回来还是挂机。不碰信令。
+            self.state = ParkState::ReParked;
+            park_registry().update_state(&context.call_info.session_id, ParkState::ReParked);
+            emit_park_event(
+                context,
+                &crate::rwi::ParkAgentLeg {
+                    call_id: context.call_info.session_id.clone(),
+                    context: self.params.context.clone(),
+                    key: self
+                        .key
+                        .clone()
+                        .map(|k| k.display_key())
+                        .unwrap_or_default(),
+                    state: "repark_timeout".to_string(),
+                    leg_id: None,
+                    destination: None,
+                    reason: Some("park_ring_timeout".to_string()),
+                },
+            );
+            tracing::warn!(
+                session_id = %context.call_info.session_id,
+                "park: agent leg ring timeout after re-park — staying re-parked"
+            );
+            return Ok(AppAction::Continue);
         }
         self.state = ParkState::Parked;
         // 振铃超时回到 Parked：把主叫的等待音切回第一段（与 park_agent_failed
@@ -1241,6 +1431,57 @@ impl ParkApp {
             "ring_timeout_secs": ring_timeout_secs,
             "record": record,
         }))
+    }
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+
+    /// 第一段（Parked）的端腿绝不能带换端头：带了就会被端侧的一次性自动应答接走，
+    /// 也就等于把普通呼入变成了"无人接也自动接"。
+    #[test]
+    fn switch_header_only_on_reparked_leg() {
+        assert!(switch_headers(false, "s-1").is_empty());
+        let headers = switch_headers(true, "s-1");
+        assert_eq!(headers.len(), 1);
+        match &headers[0] {
+            rsipstack::sip::Header::Other(name, value) => {
+                assert_eq!(name.to_string(), SWITCH_HEADER);
+                assert_eq!(value, "s-1");
+            }
+            other => panic!("换端头必须是 Other 头，实际 {other:?}"),
+        }
+    }
+
+    /// 二次挂起只允许从 Parked / ReParked 发起；Dialing / LegReady / Bridged 一律拒。
+    #[test]
+    fn dial_agent_leg_guard() {
+        assert!(can_dial_agent_leg(ParkState::Parked));
+        assert!(can_dial_agent_leg(ParkState::ReParked));
+        assert!(!can_dial_agent_leg(ParkState::Dialing));
+        assert!(!can_dial_agent_leg(ParkState::LegReady));
+        assert!(!can_dial_agent_leg(ParkState::Bridged));
+    }
+
+    /// daemon 侧按字符串识别状态（park.list / call.park.info），`ReParked` 的序列化
+    /// 必须是 snake_case 的 `re_parked`；改名就等于下游静默失配。
+    #[test]
+    fn re_parked_serializes_snake_case() {
+        let json = serde_json::to_string(&ParkState::ReParked).unwrap();
+        assert_eq!(json, "\"re_parked\"");
+        let back: ParkState = serde_json::from_str("\"re_parked\"").unwrap();
+        assert_eq!(back, ParkState::ReParked);
+    }
+
+    /// repark_audio 走 target 参数解析：配了就用，配 silent / 不配就是静音。
+    #[test]
+    fn repark_audio_param() {
+        let p = ParkAppParams::from_target("pocket?agent=980885001&repark_audio=/sounds/beep.wav");
+        assert_eq!(p.repark_audio.as_deref(), Some("/sounds/beep.wav"));
+
+        let p = ParkAppParams::from_target("pocket?agent=980885001");
+        assert!(p.repark_audio.is_none(), "不配就是静音，不该给默认音源");
     }
 }
 

@@ -854,6 +854,18 @@ impl CallController {
         Ok(())
     }
 
+    /// Remove the current bridge (both legs stay up, media is split).
+    ///
+    /// Used by apps that need to re-route media while keeping a leg answered —
+    /// e.g. the park app's mid-call device switch, where the caller stays on
+    /// hold while the agent leg is replaced.
+    pub fn unbridge(&self) -> anyhow::Result<()> {
+        self.session.send_command(CallCommand::Unbridge {
+            leg_id: LegId::from("caller"),
+        })?;
+        Ok(())
+    }
+
     /// Send a custom event to notify external systems (e.g., WebSocket, RWI).
     pub async fn notify_event(
         &self,
