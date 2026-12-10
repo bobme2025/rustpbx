@@ -41,8 +41,10 @@ COPY --from=console-assets /build/rustpbx/static/css /app/static/css
 COPY --from=console-assets /build/rustpbx/static/vendor /app/static/vendor
 COPY ./templates /app/templates
 COPY ./locales /app/locales
-COPY ./config/sounds /app/config/sounds
-RUN ln -s /app/config/sounds /app/sounds
+# 放音文件源码目录是顶层的 sounds/（不再放 config/sounds，config/ 不进版本库）。
+# 镜像里同时保留 config/sounds -> ../sounds，兼容 rustpbx 源码里 config/sounds 优先级更高的解析路径。
+COPY ./sounds /app/sounds
+RUN rm -rf /app/config/sounds && ln -s ../sounds /app/config/sounds
 
 # Copy addon static and templates
 COPY ./src/addons/acme/static /app/static/acme
