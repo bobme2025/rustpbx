@@ -1223,13 +1223,36 @@ impl CallApp for ParkApp {
                 }
 
                 if cancel {
+                    // 调用级 deadline 到点由 daemon 发 cancel，reason 里带的是
+                    // 端不可达的具体原因（endpoint_unreachable）。它必须一路落到
+                    // 话单，否则这类"端长期不可达被收线"的通话在话单上和主叫主动
+                    // 挂机无法区分。
+                    let hangup_reason = reason
+                        .clone()
+                        .unwrap_or_else(|| "park_cancelled".to_string());
                     tracing::info!(
                         session_id = %context.call_info.session_id,
-                        reason = reason.as_deref().unwrap_or(""),
+                        reason = %hangup_reason,
                         "park: cancelled by unpark cancel=true"
                     );
+                    emit_park_event(
+                        context,
+                        &crate::rwi::ParkAgentLeg {
+                            call_id: context.call_info.session_id.clone(),
+                            context: self.params.context.clone(),
+                            key: self
+                                .key
+                                .clone()
+                                .map(|k| k.display_key())
+                                .unwrap_or_default(),
+                            state: "cancelled".to_string(),
+                            leg_id: None,
+                            destination: None,
+                            reason: Some(hangup_reason.clone()),
+                        },
+                    );
                     return Ok(AppAction::Hangup {
-                        reason: None,
+                        reason: Some(CallRecordHangupReason::Other(hangup_reason)),
                         code: None,
                     });
                 }

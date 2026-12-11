@@ -4250,6 +4250,7 @@ mod tests {
             called: "980885001".into(),
             progress: None,
             state: ParkState::Parked,
+            agent_aor: None,
             parked_at: 0,
             agent_destination: None,
         };
