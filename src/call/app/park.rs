@@ -57,15 +57,76 @@ pub const DEFAULT_PARK_TONE: &str = "tone://450,1000";
 /// be auto-answered by the switch path.
 pub const SWITCH_HEADER: &str = "X-Pocket-Switch";
 
-/// Build the extra headers for the agent leg. Empty for the first-stage dial.
-fn switch_headers(switching: bool, call_id: &str) -> Vec<rsipstack::sip::Header> {
-    if !switching {
-        return Vec::new();
+/// Header carrying the CTI (ccs) callId on every agent leg.
+///
+/// 与 SIP `Call-ID` 是两套编号，本来就不该相等：`Call-ID` 是 RustPBX 自己的
+/// session id，ccs callId 是话务平台的单号。端接听时必须知道这一腿属于哪一通
+/// 电话——没有这个头，端手里只有"当前在途 INVITE"这一个变量，两条腿并发
+/// （回退残留 + 重拉的新腿）时就会接错腿。带上之后，端可以用 CTI 帧里的
+/// callId 精确校验。
+pub const CTI_CALL_ID_HEADER: &str = "X-CTI-CallID";
+
+/// 从 `X-cid`（`kubeMedia_<cc_call_id>-<called>`）里取左段的 cc callId。
+///
+/// 不走 [`ParkKey::parse_x_cid`] 的数值解析：ccs 的 callId 是 21 位十进制串，
+/// 超出 `u64`，按数值解析必然退化成 `Custom(整串)`，把 callId 丢掉。
+pub(crate) fn x_cid_call_id(value: &str) -> Option<String> {
+    let rest = value.trim().strip_prefix(KUBE_MEDIA_PREFIX)?;
+    let (call_id, _called) = rest.split_once('-')?;
+    let call_id = call_id.trim();
+    (!call_id.is_empty() && call_id != "0").then(|| call_id.to_string())
+}
+
+/// 端腿 INVITE 的附加头：换端标记（只有 `ReParked` 发）＋ CTI callId（有就带）。
+fn agent_leg_headers(
+    switching: bool,
+    call_id: &str,
+    cti_call_id: Option<&str>,
+) -> Vec<rsipstack::sip::Header> {
+    let mut headers = Vec::new();
+    if switching {
+        headers.push(rsipstack::sip::Header::Other(
+            SWITCH_HEADER.into(),
+            call_id.to_string(),
+        ));
     }
-    vec![rsipstack::sip::Header::Other(
-        SWITCH_HEADER.into(),
-        call_id.to_string(),
-    )]
+    let cti = cti_call_id.map(str::trim).unwrap_or("");
+    if !cti.is_empty() {
+        headers.push(rsipstack::sip::Header::Other(
+            CTI_CALL_ID_HEADER.into(),
+            cti.to_string(),
+        ));
+    }
+    headers
+}
+
+/// 注册时从 `X-cid`（或配置的 `key_header`）拿 cc callId 原串。
+///
+/// 只做字符串切分，不做数值解析：ccs 单号 21 位，`u64` 装不下。
+fn resolve_cti_call_id(
+    context: &ApplicationContext,
+    params: &ParkAppParams,
+) -> Option<String> {
+    let header = params
+        .key_header
+        .clone()
+        .or_else(|| {
+            park_config(context)
+                .map(|c| c.key_header.clone())
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(header) = header
+        && let Some(value) = lookup_header(&context.call_info.sip_headers, &header)
+        && let Some(id) = x_cid_call_id(&value)
+    {
+        return Some(id);
+    }
+    context
+        .call_info
+        .sip_headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("X-cid"))
+        .and_then(|(_, value)| x_cid_call_id(value))
 }
 
 /// `call.unpark{stage:"leg"}` 的合法前置状态：第一次挂起（`Parked`）与换端回退后的
@@ -198,6 +259,12 @@ pub struct ParkEntry {
     pub parked_at: i64,
     /// Destination the agent leg is being / was dialed to.
     pub agent_destination: Option<String>,
+    /// CTI（ccs）callId 的**原串**，随 `call.unpark{cc_call_id}` 或 `X-cid` 左段带进来。
+    ///
+    /// 单独存一份字符串，不靠 [`ParkKey::CcCallId`]：后者是 `u64`，装不下 21 位的
+    /// ccs 单号。端腿 INVITE 的 `X-CTI-CallID` 与 `call.unpark` 的字符串兜底匹配
+    /// 都用它。
+    pub cti_call_id: Option<String>,
 }
 
 /// Lookup shapes accepted by [`ParkRegistry::resolve`] (doc 附录B `call.unpark`).
@@ -207,9 +274,11 @@ pub enum ParkLookup {
     SessionId(String),
     /// Raw `X-cid` header value (`kubeMedia_…` or arbitrary string key).
     Xcid(String),
-    /// CC call id + agent extension (fallback when the raw `X-cid` was
-    /// unparsable on the daemon side).
-    CcCall { cc_call_id: u64, called: String },
+    /// CC call id（原串）+ agent extension（`X-cid` 在 daemon 侧没解析出来时的兜底）。
+    ///
+    /// 用 `String` 而不是 `u64`：ccs 单号是 21 位十进制，超过 `u64` 上限，
+    /// 数值化会让这条兜底永远匹配不上。
+    CcCall { cc_call_id: String, called: String },
 }
 
 /// Errors returned by [`ParkRegistry::register`].
@@ -317,6 +386,16 @@ impl ParkRegistry {
         }
     }
 
+    /// 记下这条 park 的 ccs callId（`call.unpark{cc_call_id}` 到了就覆盖注册时取的值）。
+    pub fn update_cti_call_id(&self, session_id: &str, cti_call_id: Option<String>) {
+        for mut item in self.entries.iter_mut() {
+            if item.value().call_id == session_id {
+                item.value_mut().cti_call_id = cti_call_id;
+                return;
+            }
+        }
+    }
+
     /// Remove the entry owned by `session_id` (park teardown).
     pub fn remove_by_session(&self, session_id: &str) {
         self.entries.retain(|_, entry| entry.call_id != session_id);
@@ -346,13 +425,18 @@ impl ParkRegistry {
                         .map(|e| e.value().clone())
                 })
             }
-            ParkLookup::CcCall { cc_call_id, called } => self
-                .entries
-                .get(&ParkKey::CcCallId(*cc_call_id))
-                .map(|e| e.value().clone())
-                // Honor the agent extension as a secondary filter (the lookup
-                // is "cc_call_id + called"); lenient when `called` is empty.
-                .filter(|entry| called.is_empty() || entry.called == *called),
+            ParkLookup::CcCall { cc_call_id, called } => {
+                // 按字符串比对 `cti_call_id`：ccs 单号 21 位十进制，`u64` 装不下，
+                // 走数值 key 的旧实现永远匹配不上（只能退化成靠 called 兜底）。
+                let wanted = cc_call_id.trim();
+                self.entries
+                    .iter()
+                    .find(|item| {
+                        item.value().cti_call_id.as_deref() == Some(wanted)
+                            && (called.is_empty() || item.value().called == *called)
+                    })
+                    .map(|item| item.value().clone())
+            }
         }
     }
 
@@ -391,6 +475,7 @@ pub fn park_entry_json(entry: &ParkEntry) -> serde_json::Value {
         "state": entry.state,
         "parked_at": entry.parked_at,
         "progress": entry.progress,
+        "cti_call_id": entry.cti_call_id,
     })
 }
 
@@ -605,6 +690,9 @@ pub struct ParkApp {
     /// 183 / 要不要再 answer"的判断都读它，**不要**用 `state` 推断——
     /// `dial_agent_leg` 会把 ReParked 也改成 Dialing，光看 state 分不出来。
     caller_answered: bool,
+    /// CTI（ccs）callId 原串：注册时取 `X-cid` 左段，`call.unpark{cc_call_id}`
+    /// 到了就以命令里的值为准。端腿 INVITE 的 `X-CTI-CallID` 用它。
+    cti_call_id: Option<String>,
 }
 
 impl ParkApp {
@@ -623,6 +711,7 @@ impl ParkApp {
             ring_timeout: None,
             repark_audio: None,
             caller_answered: false,
+            cti_call_id: None,
         }
     }
 
@@ -721,8 +810,13 @@ impl ParkApp {
         // 换端腿的判据：只有从 ReParked 发出才带 X-Pocket-Switch，第一段（Parked）
         // 的普通呼入不带，端侧的一次性自动应答由此不会被误触发。
         let switching = matches!(self.state, ParkState::ReParked);
+        let headers = agent_leg_headers(
+            switching,
+            &context.call_info.session_id,
+            self.cti_call_id.as_deref(),
+        );
         match controller
-            .originate_call_with_headers(&destination, None, switch_headers(switching, &context.call_info.session_id), Some(LegPurpose::Agent))
+            .originate_call_with_headers(&destination, None, headers, Some(LegPurpose::Agent))
             .await
         {
             Ok(leg_id) => {
@@ -1125,6 +1219,9 @@ impl CallApp for ParkApp {
             })
             .unwrap_or(2000);
         let ringback = self.resolve_ringback(context);
+        // 注册这一刻就把 ccs callId 记下来（X-cid 左段原串），后面 unpark 再带
+        // `cc_call_id` 时会用命令里的值覆盖——命令是后到的，以它为准。
+        self.cti_call_id = resolve_cti_call_id(context, &self.params);
         let entry = ParkEntry {
             key: key.clone(),
             call_id: context.call_info.session_id.clone(),
@@ -1136,6 +1233,7 @@ impl CallApp for ParkApp {
             agent_aor: None,
             parked_at: chrono::Utc::now().timestamp_millis(),
             agent_destination: None,
+            cti_call_id: self.cti_call_id.clone(),
         };
         if let Err(ParkRegisterError::Full { max }) =
             park_registry().register(entry, max)
@@ -1218,6 +1316,18 @@ impl CallApp for ParkApp {
                 let reason = data.get("reason").and_then(|v| v.as_str()).map(str::to_string);
                 let aor = data.get("aor").and_then(|v| v.as_str()).map(str::to_string);
                 let record = data.get("record").and_then(|v| v.as_bool());
+                // 命令带来的 ccs callId 是后到的、更权威：覆盖注册时从 X-cid 取的。
+                // 原串直接用（ccs 单号 21 位，不做数值解析），空值不覆盖。
+                if let Some(cti) = data
+                    .get("cc_call_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.cti_call_id = Some(cti.to_string());
+                    park_registry()
+                        .update_cti_call_id(&context.call_info.session_id, Some(cti.to_string()));
+                }
                 if let Some(secs) = data.get("ring_timeout_secs").and_then(|v| v.as_u64()) {
                     self.ring_timeout = Some(Duration::from_secs(secs));
                 }
@@ -1550,8 +1660,8 @@ mod switch_tests {
     /// 也就等于把普通呼入变成了"无人接也自动接"。
     #[test]
     fn switch_header_only_on_reparked_leg() {
-        assert!(switch_headers(false, "s-1").is_empty());
-        let headers = switch_headers(true, "s-1");
+        assert!(agent_leg_headers(false, "s-1", None).is_empty());
+        let headers = agent_leg_headers(true, "s-1", None);
         assert_eq!(headers.len(), 1);
         match &headers[0] {
             rsipstack::sip::Header::Other(name, value) => {
@@ -1560,6 +1670,38 @@ mod switch_tests {
             }
             other => panic!("换端头必须是 Other 头，实际 {other:?}"),
         }
+    }
+
+    /// 端靠 `X-CTI-CallID` 精确校验"接的是哪一通"：ccs 单号 21 位、超出 u64，
+    /// 必须原串透传，且与 SIP Call-ID 无关。
+    #[test]
+    fn cti_call_id_header_passes_raw_string() {
+        let cid = "202643402064430907739";
+        let headers = agent_leg_headers(false, "s-1", Some(cid));
+        assert_eq!(headers.len(), 1);
+        match &headers[0] {
+            rsipstack::sip::Header::Other(name, value) => {
+                assert_eq!(name.to_string(), CTI_CALL_ID_HEADER);
+                assert_eq!(value, cid);
+            }
+            other => panic!("CTI 头必须是 Other 头，实际 {other:?}"),
+        }
+        // 空串等于没给，不该发空头。
+        assert!(agent_leg_headers(false, "s-1", Some("")).is_empty());
+        // 换端 + CTI 头并存，顺序为换端头在前。
+        let both = agent_leg_headers(true, "s-1", Some(cid));
+        assert_eq!(both.len(), 2);
+    }
+
+    /// x_cid 形如 `kubeMedia_<cc_call_id>-<called>`，只做字符串切分取左段。
+    #[test]
+    fn x_cid_call_id_splits_raw_string() {
+        assert_eq!(
+            x_cid_call_id("kubeMedia_202643402064430907739-98088").as_deref(),
+            Some("202643402064430907739")
+        );
+        assert_eq!(x_cid_call_id(""), None);
+        assert_eq!(x_cid_call_id("kubeMedia_"), None);
     }
 
     /// 二次挂起只允许从 Parked / ReParked 发起；Dialing / LegReady / Bridged 一律拒。
@@ -1668,6 +1810,7 @@ mod tests {
             agent_aor: None,
             parked_at: 1_732_500_000_123,
             agent_destination: None,
+            cti_call_id: Some("42".into()),
         };
         registry.register(entry.clone(), 2000).unwrap();
         assert_eq!(registry.len(), 1);
@@ -1686,7 +1829,7 @@ mod tests {
         );
         assert_eq!(
             registry
-                .resolve(&ParkLookup::CcCall { cc_call_id: 42, called: "980885001".into() })
+                .resolve(&ParkLookup::CcCall { cc_call_id: "42".into(), called: "980885001".into() })
                 .unwrap()
                 .call_id,
             "s-1"
@@ -1727,6 +1870,7 @@ mod tests {
             agent_aor: None,
             parked_at: 0,
             agent_destination: None,
+            cti_call_id: None,
         };
         registry.register(make("s-1"), 1).unwrap();
         // Same key, different call: latest-wins upsert (with warning).
@@ -1790,6 +1934,7 @@ mod tests {
             agent_aor: None,
             parked_at: 0,
             agent_destination: None,
+            cti_call_id: None,
         }
     }
 
@@ -1890,27 +2035,29 @@ mod tests {
         // Two entries sharing the same cc_call_id but different agent exts.
         let mut a = park_entry_for("cc-a", ParkKey::CcCallId(555));
         a.called = "1001".into();
+        a.cti_call_id = Some("555".into());
         let mut b = park_entry_for("cc-b", ParkKey::CcCallId(555));
         b.called = "2002".into();
+        b.cti_call_id = Some("555".into());
         // Same key (CcCallId(555)) — latest-wins, so register b then a.
         registry.register(b, 100).unwrap();
         registry.register(a, 100).unwrap();
 
         // Empty `called` is lenient: returns the stored entry.
         assert!(registry
-            .resolve(&ParkLookup::CcCall { cc_call_id: 555, called: String::new() })
+            .resolve(&ParkLookup::CcCall { cc_call_id: "555".into(), called: String::new() })
             .is_some());
         // A `called` that matches the stored entry resolves.
         assert_eq!(
             registry
-                .resolve(&ParkLookup::CcCall { cc_call_id: 555, called: "1001".into() })
+                .resolve(&ParkLookup::CcCall { cc_call_id: "555".into(), called: "1001".into() })
                 .unwrap()
                 .call_id,
             "cc-a"
         );
         // A `called` that does NOT match the stored entry is filtered out.
         assert!(registry
-            .resolve(&ParkLookup::CcCall { cc_call_id: 555, called: "9999".into() })
+            .resolve(&ParkLookup::CcCall { cc_call_id: "555".into(), called: "9999".into() })
             .is_none());
     }
 

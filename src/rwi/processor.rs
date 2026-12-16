@@ -287,9 +287,8 @@ impl RwiCommandProcessor {
         }
         if !cc_call_id.is_empty()
             && !called.is_empty()
-            && let Ok(id) = cc_call_id.trim().parse::<u64>()
             && let Some(entry) = registry.resolve(&ParkLookup::CcCall {
-                cc_call_id: id,
+                cc_call_id: cc_call_id.trim().to_string(),
                 called: called.to_string(),
             })
         {
@@ -4253,6 +4252,7 @@ mod tests {
             agent_aor: None,
             parked_at: 0,
             agent_destination: None,
+            cti_call_id: None,
         };
         registry
             .register(entry(ParkKey::Custom("rk-1".into()), "s-key"), 100)
